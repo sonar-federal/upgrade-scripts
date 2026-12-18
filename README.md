@@ -2,6 +2,29 @@
 
 Scripts for the upgrade path 8.9.10, 9.9.9, 2025.1.8, 2026.1.9, 2026.5.7 on a Linux host with a zip installation, systemd and Microsoft SQL Server. They are the on-host part of the upgrade that was validated on RHEL 8.9 with SQL Server 2019: four hops one after another, with database migrations of 44, 72, 61 and 92 seconds. FIPS mode was switched on after the second hop, so hops 3 and 4 ran with it on.
 
+## How it works
+
+You run one command, `sudo ./sonar-upgrade.sh`, and it does the same sequence for each of the four versions in turn. It works because of how a zip installation is laid out:
+
+- Every version sits in its own folder: `/opt/sonarqube-8.9.10.61524`, `/opt/sonarqube-9.9.9.104369`, and so on.
+- `/opt/sonarqube` is a symlink that points at the folder in use.
+- The systemd unit starts SonarQube from that path (`java -jar /opt/sonarqube/lib/sonar-application-<version>.jar`).
+
+So "pointing it at the new version" is exactly what a hop does: it unpacks the next zip beside the running one, switches the symlink and rewrites the unit's `ExecStart` line (new jar, the Java that version needs), and starts the service. The old folder stays on disk untouched, which is what makes a rollback possible.
+
+For each hop, in this order:
+
+1. **Checks, while SonarQube is still running.** The zip and its checksum, the Java binary, the symlink layout, that the running version is the one this hop starts from, and a dry run of `sonar-hop.sh`. Any problem stops the run before anything is changed.
+2. **Stop** the service and confirm it is stopped.
+3. **Back up the database** with your backup command (`backup-mssql.sh` by default). If it fails, the run stops with the old version still in place.
+4. **Switch** (`sonar-hop.sh`): unpack the zip, write the new `sonar.properties` (database and listener settings carried over, plus `EXTRA_PROPERTIES_FILE`), point the symlink and the unit at the new folder.
+5. **Start** the new version. It answers with `DB_MIGRATION_NEEDED`.
+6. **Migrate**: the script calls `/api/system/migrate_db` and waits for `UP`. It gives up early if the status stays `DOWN` or the service exits.
+7. **Check** that the server reports exactly the version the hop installed, then run your optional `POST_HOP_CMD`.
+8. **Next hop.** The path has to go through each long-term-active release in order, which is why there are four hops and not one.
+
+If a step fails, the script stops there and tells you which of three states you are in: nothing changed, not switched yet, or switched and started. The next-step advice for each is in "If a hop fails" below. `sonar-rollback.sh` reverses a hop: it stops the service, restores the database backup taken before that hop, points the symlink and unit back at the earlier folder, and starts it.
+
 | File (in the order you use them) | What it does |
 |---|---|
 | `sonar-upgrade.conf.example` | Start here: copy it to `sonar-upgrade.conf` and edit it. Every setting, with defaults. |
