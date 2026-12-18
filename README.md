@@ -1,0 +1,64 @@
+# SonarQube Server 8.9 to 2026.5 LTA: upgrade scripts
+
+Scripts for the upgrade path 8.9.10, 9.9.9, 2025.1.8, 2026.1.9, 2026.5.7 on a Linux host with a zip installation, systemd and Microsoft SQL Server. They are the on-host part of the upgrade that was validated on RHEL 8.9 with SQL Server 2019: four hops one after another, with database migrations of 44, 72, 61 and 92 seconds. FIPS mode was switched on after the second hop, so hops 3 and 4 ran with it on.
+
+| File (in the order you use them) | What it does |
+|---|---|
+| `sonar-upgrade.conf.example` | Start here: copy it to `sonar-upgrade.conf` and edit it. Every setting, with defaults. |
+| `sonar-upgrade.sh` | The one you run. Runs the hops in order: checks, stop, your database backup, `sonar-hop.sh`, start, wait for the migration prompt, run the migration, wait for UP, check the version, your optional check. Stops at the first failure. `--check` checks the inputs and changes nothing. |
+| `backup-mssql.sh`, `restore-mssql.sh` | SQL Server backup (`CHECKSUM`, then `RESTORE VERIFYONLY`) and restore. Replace them with your own procedure if you prefer. |
+| `sonar-rollback.sh` | Goes back to an earlier version: stop, restore the database backup, switch to the earlier tree, start, check the version. |
+| `sonar-hop.sh` | Called by `sonar-upgrade.sh` and `sonar-rollback.sh`; you do not run it yourself. One hop on the SonarQube host: checks the zip, unpacks it next to the running version, writes a fresh `sonar.properties` with the database and listener settings, points the symlink and the service at the new tree. Does not start it. |
+
+## Before you start
+
+- **Install layout.** `/opt/sonarqube` must be a symlink to the active tree, with each version in its own folder beside it (`/opt/sonarqube-<full version>`), and the systemd unit must start SonarQube with `java -jar .../sonar-application-<version>.jar`. If `/opt/sonarqube` is a plain directory, convert it once with the service stopped: `mv /opt/sonarqube /opt/sonarqube-<full version>`, then `ln -s /opt/sonarqube-<full version> /opt/sonarqube`, and check that the unit still points at `/opt/sonarqube/...`. The scripts refuse to run on a plain directory. If your unit starts SonarQube another way, set `UPDATE_UNIT=0` and switch Java yourself; in that mode run one hop at a time (`sudo ./sonar-upgrade.sh 1`, then 2, and so on) and change the unit's Java between hops 2 and 3. With the default `UPDATE_UNIT=1`, the script replaces the whole `ExecStart=` line of the unit with `java -jar` and the new jar, so options on that line (for example `-Xmx` or `-D` flags) are dropped: move them to `EXTRA_PROPERTIES_FILE` as `*.javaOpts` settings.
+- **Zips.** Put the four zips and their `.sha256` files in `/opt/staging`, named `sonarqube-enterprise-<full version>.zip` (set `ZIP_PREFIX` for another edition). The validated run downloaded them from `https://binaries.sonarsource.com/CommercialDistribution/sonarqube-enterprise/`.
+- **Java.** Java 17 for hops 1 and 2, Java 21 for hops 3 and 4. On RHEL 8 the validated run installed `java-17-openjdk-headless` and `java-21-openjdk-devel`. 2026.1 needs a full JDK and drops Java 17 on the server. Keep Java 11 (`java-11-openjdk-headless`) until 2026.5 is accepted: a rollback to 8.9 needs it.
+- **Tools and access.** Run as root on the SonarQube host. It needs `curl`, `unzip` and `sha256sum`. For `backup-mssql.sh` it also needs `sqlcmd` (Microsoft's `mssql-tools18`) and network access to the database port. The backup login needs the right to back up and restore the database. `BACKUP_DIR` is a folder on the SQL Server machine that the SQL Server service can write to.
+- **Space.** Keep the database volume under 50% full, because a migration can temporarily double the database disk usage. Each hop leaves one more install tree in `/opt`.
+- **Settings and plugins.** Only the database settings and the listener host and port carry over. Everything else you set in `sonar.properties` (LDAP, SAML, proxy, `sonar.web.context`, `sonar.path.*`, the `*.javaOpts` memory settings, `sonar.secretKeyPath`) must go in a file named by `EXTRA_PROPERTIES_FILE`; it can hold passwords, so make it readable by root only. In the validated run LDAP sign-in returned 401 after every upgrade until the settings were re-applied. Third-party plugins do not carry over either: install a release that supports the target version, or leave the plugin out.
+
+## Run it
+
+1. Copy the folder to the host. Copy `sonar-upgrade.conf.example` to `sonar-upgrade.conf` in the same folder and edit it. `BACKUP_CMD` and `RESTORE_CMD` are required. If the backup login's password goes in that file as `export SQLCMDPASSWORD=...`, run `chmod 600 sonar-upgrade.conf`: `sudo` drops variables exported in your own shell, so they would never reach the backup, and the file keeps the password out of your shell history and the process list. Also check `SONAR_USER` in that file: it must be the account that owns your install tree (default `sonarqube`), because the scripts only check that the account exists: a wrong existing account would become the owner of every new tree.
+2. Try the backup once by hand, with the settings from that file, and look at the file it makes: `sudo bash -c 'here=$PWD; . ./sonar-upgrade.conf; HOP_VERSION=trial bash -c "$BACKUP_CMD"'`. The backup file is on the SQL Server machine, in `BACKUP_DIR`; delete the trial file there afterwards, and make sure that folder has room for one backup per hop (the validated run's backups were 25 to 60 MB each).
+3. Check the inputs. This changes nothing, but it does not test your backup command, the database login, disk space or `POST_HOP_CMD`:
+
+   `sudo ./sonar-upgrade.sh --check`
+
+4. Upgrade a copy of your instance first, with the same steps (restore a backup of your database onto a second SQL Server database and a second host). Then, in the maintenance window and inside `tmux` or `screen` so that a dropped SSH session cannot interrupt a hop:
+
+   `sudo ./sonar-upgrade.sh`
+
+   One hop only: `sudo ./sonar-upgrade.sh 2`. The log is written to `LOG_DIR`.
+
+Sonar documents two settings for the SQL Server JDBC URL: "If your Microsoft SQL Server does not support encryption, you must add `encrypt=false`", and "If your Microsoft SQL Server requires encryption but you do not want SonarQube to validate the certificate, you must add `trustServerCertificate=true`". In the validated run the first start on hop 1 failed with `PKIX path building failed` and `;encrypt=false` fixed it on SQL Server 2019. Choose the setting that matches your server, and set `JDBC_FIX` to have it applied on hop 1, only when that error is in the log. It is empty by default, so the script does not change your connection security unless you ask it to.
+
+## If a hop fails
+
+The script stops at the first failed step and never restarts the old version by itself: the database may already be migrated. After the service was stopped, a failure can leave SonarQube running but not usable (status `DB_MIGRATION_NEEDED`, `DB_MIGRATION_RUNNING` or `DOWN`); the log shows the status. Read the log and the service log first, then choose:
+
+- **The hop failed before the switch** (the log says the install was NOT switched: the backup or `sonar-hop.sh` failed; if the service did not stop, nothing was changed and the old version is still running). The link still points at the old version. Fix the cause, start the old version (`sudo systemctl start sonarqube`), remove `/opt/sonarqube-<new full version>` if it was left behind, and run the same hop again: `sudo ./sonar-upgrade.sh <same hop number>`.
+- **Continue** (the hop failed after the switch). Fix the cause. If the new version is not running, start it: `sudo systemctl start sonarqube`. If its status is `DB_MIGRATION_NEEDED`, run the migration: `curl -s -X POST http://localhost:9000/api/system/migrate_db`, and wait until `curl -s http://localhost:9000/api/system/status` shows `UP` with the version you expect. Then run the next hop on its own: `sudo ./sonar-upgrade.sh <next hop number>`. For a certificate error on hop 1, add the setting from the previous section to `sonar.properties` in the new tree first.
+- **Roll back.** Use the backup taken before the hop you are undoing, or the one taken before hop 1 to go all the way back to 8.9. The backup path is printed by `backup-mssql.sh` ("backup verified: ..."). The earlier tree must still be in `/opt`:
+
+  `sudo ./sonar-rollback.sh <full version of your 8.9 install, for example 8.9.10.61524> /usr/lib/jvm/jre-11-openjdk/bin/java <backup file>`
+
+  The backup must be the one taken before the hop you are undoing (the file name carries the version the hop upgraded to), and the version you give must be the one that backup holds. If the restore ran but the switch then failed, the database and the install are out of step: do not start the service; fix the cause and run the same rollback command again, which restores again and then switches.
+
+  Trees of the later versions stay on disk; remove them (`/opt/sonarqube-<later full version>`) before you run the upgrade again, because `sonar-upgrade.sh` refuses to start a hop whose tree exists.
+
+In an earlier validation run on the same environment, eight rollbacks to 8.9.10 (six from 2026.5.7, one from 9.9.9, one from 2025.1.8) took 27 to 32 seconds from the completed stop to UP, restore included. Those ran on a small database (about 45 MB), without FIPS mode, and only one was followed by a comparison of the data, so expect longer on a large database and check your data after a rollback.
+
+## After the upgrade
+
+The scripts do the install and migration. These stay with you: custom profiles that lose rules Sonar removed, scanners and CI agents on Java 21 (Sonar's 2026.5 release notes: "Starting with version 2026.4, Java 21 is required" when JRE auto-provisioning is not used), and your own CLI and scanner versions.
+
+## What was checked
+
+- The hop logic and the order of the steps ran for real in the validated run, in the scripts these were generalized from: four hops on RHEL 8.9 with SQL Server 2019, each reaching UP with the data compared against 8.9. Eight rollbacks ran in an earlier run of the validation environment, through the scripts these were generalized from; `sonar-rollback.sh` and `restore-mssql.sh` themselves have only run against the simulated install tree.
+- This packaged form is generalized from those scripts (settings in place of fixed paths, `--check`, `EXTRA_PROPERTIES_FILE`, a version check after each hop, a local orchestrator). It was checked with ShellCheck and with a harness of 82 checks that runs the scripts against a simulated install tree. It has not been run against a live SonarQube instance in this form, which is why step 4 above is a copy of your instance.
+- The snapshot comparison used to prove that all data was carried over (76 sections) is not included. It is built around the validation instance's data and would need rewriting for yours.
+
+These scripts are an example to adapt, provided as is. They are not part of the SonarQube product and are outside the scope of Sonar Support; read them, and rehearse on a copy, before you run them as root.

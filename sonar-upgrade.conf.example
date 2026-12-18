@@ -1,0 +1,61 @@
+# Settings for sonar-upgrade.sh and sonar-rollback.sh. Copy to sonar-upgrade.conf in this folder and edit
+# it. This file is read as bash. Every setting has a default (shown); BACKUP_CMD and RESTORE_CMD are required.
+# If the file holds a password, restrict it: chmod 600 sonar-upgrade.conf
+
+# --- How your host is laid out -------------------------------------------------------------
+#SONAR_URL=http://localhost:9000               # where the web API answers; include sonar.web.context if you set one
+#SERVICE_NAME=sonarqube                        # systemd service
+#SONAR_LINK=/opt/sonarqube                     # must be a symlink to the active install tree
+#STAGING_DIR=/opt/staging                      # holds sonarqube-enterprise-<version>.zip and its .sha256 file
+#ZIP_PREFIX=sonarqube-enterprise               # "sonarqube" for the Community Build zip
+#SONAR_USER=sonarqube                          # owner of the install trees (read by sonar-hop.sh)
+#UPDATE_UNIT=1                                 # 0 if your unit does not start SonarQube with java -jar (see the README)
+# Lines appended to each new sonar.properties. Only the database and listener settings are carried over
+# by themselves; put everything else here: LDAP and SAML, proxy, sonar.web.context, sonar.path.*,
+# the *.javaOpts heap settings, sonar.secretKeyPath. The file can hold passwords: mode 600, owned by root.
+#EXTRA_PROPERTIES_FILE=/root/sonar-extra.properties
+
+# --- Java for each hop (full paths) ---------------------------------------------------------
+#JAVA17=/usr/lib/jvm/jre-17-openjdk/bin/java   # hops 1 and 2
+#JAVA21=/usr/lib/jvm/java-21-openjdk/bin/java  # hops 3 and 4 (2026.1 and later need a full JDK)
+
+# --- Database backup and restore (required) ------------------------------------------------
+# BACKUP_CMD runs after the service is stopped and before the switch. It receives HOP_NUMBER and
+# HOP_VERSION. The hop does not continue if it fails. RESTORE_CMD is used by sonar-rollback.sh and
+# receives BACKUP_FILE. backup-mssql.sh and restore-mssql.sh read the settings below.
+# $here is the folder that holds these scripts.
+#export DB_HOST=db.example.com
+#export DB_NAME=sonarqube
+#export DB_USER=backup_user
+#export SQLCMDPASSWORD='...'                   # sudo drops variables exported in your shell, so set it here
+#export BACKUP_DIR=/var/opt/mssql/backup       # on the SQL Server machine, writable by the SQL Server service
+#export SQLCMD_OPTS=-C                         # only if the SQL Server certificate is not trusted by this host
+BACKUP_CMD="'$here/backup-mssql.sh'"
+RESTORE_CMD="'$here/restore-mssql.sh'"
+
+# --- Optional -------------------------------------------------------------------------------
+# Runs after each hop reaches UP and reports the right version, for example your own sign-in test or an
+# analysis. Receives HOP_NUMBER and HOP_VERSION. The run stops if it fails.
+#POST_HOP_CMD='/usr/local/bin/my-post-upgrade-check.sh'
+
+# SQL Server only. If hop 1 does not start and the log shows a certificate error (PKIX path building
+# failed), Sonar documents two settings for the JDBC URL (see the README). Set one here to have it
+# applied once on hop 1, only when that error is in the log. Empty by default: the script then stops
+# and you decide.
+#JDBC_FIX=encrypt=false                        # or trustServerCertificate=true
+
+#START_TIMEOUT=300                             # seconds to wait for the migration prompt
+#MIGRATION_TIMEOUT=3600                        # seconds to wait for the migration to finish (a big database needs longer)
+#POLL_SECONDS=5                                # whole seconds between status checks, at least 1
+#LOG_DIR=$here                                 # where the run logs are written
+
+# --- The hops -------------------------------------------------------------------------------
+# These are the versions of the validated run. If Sonar has released newer patch releases of the same
+# lines, use them: change the version here, in the zip you download, and nothing else.
+# number|full version|java|version the hop starts from
+#HOPS=(
+#  "1|9.9.9.104369|$JAVA17|8.9"
+#  "2|2025.1.8.123366|$JAVA17|9.9"
+#  "3|2026.1.9.135606|$JAVA21|2025.1"
+#  "4|2026.5.7.136475|$JAVA21|2026.1"
+#)
