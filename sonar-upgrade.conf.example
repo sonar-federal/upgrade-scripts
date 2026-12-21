@@ -9,6 +9,8 @@
 #STAGING_DIR=/opt/staging                      # holds sonarqube-enterprise-<version>.zip and its .sha256 file
 #ZIP_PREFIX=sonarqube-enterprise               # "sonarqube" for the Community Build zip
 #SONAR_USER=sonarqube                          # owner of the install trees (read by sonar-hop.sh)
+#SONAR_GROUP=sonarqube                         # group of the install trees (default: the same as SONAR_USER)
+#UNIT_FILE=/etc/systemd/system/sonarqube.service  # the unit that sonar-hop.sh rewrites
 #UPDATE_UNIT=1                                 # 0 if your unit does not start SonarQube with java -jar (see the README)
 # Lines appended to each new sonar.properties. Only the database and listener settings are carried over
 # by themselves; put everything else here: LDAP and SAML, proxy, sonar.web.context, sonar.path.*,

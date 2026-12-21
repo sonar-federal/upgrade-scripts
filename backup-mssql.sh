@@ -15,6 +15,8 @@
 #                                        trusted. -b is always passed: without it sqlcmd returns 0 on SQL errors
 #   HOP_VERSION                          set by sonar-upgrade.sh; used in the file name
 #
+# The backup is COPY_ONLY, so it does not become the base of your differential backups and does not
+# break the chain of your own backup schedule.
 # The file name carries a UTC timestamp, so an earlier backup is never overwritten. Keep every
 # backup until the whole upgrade is accepted: a rollback restores the one taken before its hop.
 set -euo pipefail
@@ -40,6 +42,6 @@ run() {
 }
 
 echo "backup: $file"
-run "BACKUP DATABASE [$db_name] TO DISK=N'$file' WITH COMPRESSION, CHECKSUM, INIT"
+run "BACKUP DATABASE [$db_name] TO DISK=N'$file' WITH COPY_ONLY, COMPRESSION, CHECKSUM, INIT"
 run "RESTORE VERIFYONLY FROM DISK=N'$file' WITH CHECKSUM"
 echo "backup verified: $file"
