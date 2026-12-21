@@ -29,6 +29,7 @@ test -r "$conf" || { echo "settings file not found: $conf (copy sonar-upgrade.co
 source "$conf"
 
 : "${SONAR_URL:=http://localhost:9000}"
+: "${DB_CHECK:=1}"
 : "${SERVICE_NAME:=sonarqube}"
 : "${SONAR_LINK:=/opt/sonarqube}"
 : "${STAGING_DIR:=/opt/staging}"
@@ -52,7 +53,7 @@ fi
 [[ "$POLL_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo "POLL_SECONDS must be a whole number of at least 1" >&2; exit 2; }
 export SONAR_LINK STAGING_DIR ZIP_PREFIX SERVICE_NAME
 # Settings that only sonar-hop.sh reads are passed on when the settings file sets them.
-for name in SONAR_USER SONAR_GROUP UNIT_FILE UPDATE_UNIT EXTRA_PROPERTIES_FILE; do
+for name in SONAR_USER SONAR_GROUP UNIT_FILE UPDATE_UNIT EXTRA_PROPERTIES_FILE DB_HOST DB_NAME; do
   [ -z "${!name+x}" ] || export "${name?}"
 done
 
@@ -133,6 +134,89 @@ wait_migration() { # wait_migration <timeout seconds>
   printf '%s' "${status:-NO_ANSWER}"; return 1
 }
 
+# SonarQube reaches the database through sonar.jdbc.url, but the bundled backup script reaches it through
+# DB_HOST and DB_NAME. Both must name the same database, or the backup would copy the wrong one. This
+# compares them before anything is stopped. It only applies when the settings file sets DB_HOST or DB_NAME,
+# or when BACKUP_CMD is the bundled backup-mssql.sh. DB_CHECK=0 (only the value 0) turns it off, for
+# example when DB_HOST is an address and the JDBC URL uses a name for the same server.
+lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+trim_value() { # strip blanks and one pair of braces, which the JDBC URL syntax allows around a value
+  local v=$1
+  v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+  if [[ "$v" == \{*\} ]]; then v=${v#\{}; v=${v%\}}; fi
+  printf '%s' "$v"
+}
+# split_target <server[\instance][:port]> or the sqlcmd form <server[\instance][,port]>
+# sets t_host, t_inst and t_port
+split_target() {
+  local s=$1
+  t_host=""; t_inst=""; t_port=""
+  s=${s#tcp:}; s=${s#np:}; s=${s#lpc:}; s=${s#admin:}
+  case "$s" in "(local)"|.) s=localhost ;; esac
+  if [[ "$s" == *,* ]]; then t_port=${s##*,}; s=${s%,*}; fi
+  if [[ "$s" == *\\* ]]; then t_inst=${s#*\\}; s=${s%%\\*}; fi
+  if [[ "$s" == *:*:* ]]; then t_host=$s
+  elif [[ "$s" == *:* ]]; then t_port=${s#*:}; t_host=${s%%:*}
+  else t_host=$s; fi
+  if [[ "$t_inst" == *:* ]]; then t_port=${t_inst#*:}; t_inst=${t_inst%%:*}; fi
+  t_host=$(lc "$t_host")
+  case "$t_host" in localhost|127.[0-9]*.[0-9]*.[0-9]*|::1) t_host=localhost ;; esac
+  t_inst=$(lc "$t_inst")
+}
+check_db_target() { # check_db_target <hop number>
+  local number=$1 props="$SONAR_LINK/conf/sonar.properties" url first hostpart part key val
+  local prop_server="" prop_inst="" prop_port="" url_db="" parts=() u_host u_inst u_port w_host w_inst w_port want_db
+  [ "$DB_CHECK" != 0 ] || return 0
+  [ -n "${DB_HOST:-}" ] || [ -n "${DB_NAME:-}" ] || [[ "$BACKUP_CMD" == *backup-mssql.sh* ]] || return 0
+  if [ ! -r "$props" ]; then
+    log "WARNING: hop $number: cannot read $props, so DB_HOST and DB_NAME were not compared with sonar.jdbc.url (run as root to include this check)"
+    return 0
+  fi
+  url=$(sed -n 's/^[[:space:]]*sonar\.jdbc\.url[[:space:]]*[=:][[:space:]]*//p' "$props" | tail -1 | tr -d '\r' || true)
+  url=${url//\\\\/\\}   # a Java properties file writes a backslash as two
+  if [[ "$url" != jdbc:sqlserver://* ]]; then
+    log "WARNING: hop $number: sonar.jdbc.url was not found in $props or is not a SQL Server URL, so DB_HOST and DB_NAME were not compared with it"
+    return 0
+  fi
+  IFS=';' read -r -a parts <<< "$url"
+  first=${parts[0]}; hostpart=${first#*//}
+  if [ "${#parts[@]}" -gt 1 ]; then
+    for part in "${parts[@]:1}"; do
+      key=$(lc "$(trim_value "${part%%=*}")"); val=$(trim_value "${part#*=}")
+      case "$key" in
+        servername|server) prop_server=$val ;;
+        databasename|database) url_db=$val ;;
+        instancename) prop_inst=$val ;;
+        portnumber|port) prop_port=$val ;;
+      esac
+    done
+  fi
+  [ -n "$hostpart" ] || hostpart=$prop_server
+  if [ -z "$hostpart" ]; then
+    log "WARNING: hop $number: no server name found in sonar.jdbc.url, so DB_HOST was not compared with it"
+    return 0
+  fi
+  split_target "$hostpart"; u_host=$t_host; u_inst=$t_inst; u_port=$t_port
+  [ -n "$u_inst" ] || u_inst=$(lc "$prop_inst")
+  [ -n "$u_port" ] || u_port=$prop_port
+  split_target "${DB_HOST:-localhost}"; w_host=$t_host; w_inst=$t_inst; w_port=$t_port
+  want_db=${DB_NAME:-sonarqube}
+  if [ "$u_host" != "$w_host" ]; then
+    die "hop $number: SonarQube connects to the database server '$u_host' (sonar.jdbc.url) but the backup would use DB_HOST '${DB_HOST:-localhost}'. Make them name the same server, or set DB_CHECK=0 if they are two names for one server; nothing was changed"
+  fi
+  if [ -n "$u_inst" ] && [ -n "$w_inst" ] && [ "$u_inst" != "$w_inst" ]; then
+    die "hop $number: SonarQube uses the SQL Server instance '$u_inst' (sonar.jdbc.url) but the backup would use '$w_inst' (DB_HOST). Make them match; nothing was changed"
+  fi
+  if [ -n "$u_port" ] && [ -n "$w_port" ] && [ "$u_port" != "$w_port" ]; then
+    die "hop $number: SonarQube uses port '$u_port' (sonar.jdbc.url) but the backup would use '$w_port' (DB_HOST). Make them match; nothing was changed"
+  fi
+  if [ -z "$url_db" ]; then
+    log "WARNING: hop $number: sonar.jdbc.url has no databaseName, so SonarQube uses the default database of its login; make sure that is '$want_db' (DB_NAME)"
+  elif [ "$(lc "$url_db")" != "$(lc "$want_db")" ]; then
+    die "hop $number: SonarQube uses the database '$url_db' (sonar.jdbc.url) but the backup would use DB_NAME '$want_db'. Make them match; nothing was changed"
+  fi
+}
+
 # Everything that can be checked while the server is still running.
 preflight() { # preflight <number> <version> <java> <previous> <1: also check the running version and the hop inputs>
   local number=$1 version=$2 java=$3 previous=$4 check_running=$5 zip running_version expected out
@@ -156,6 +240,7 @@ preflight() { # preflight <number> <version> <java> <previous> <1: also check th
       "$previous".*) ;;
       *) die "hop $number starts from $previous but the server runs ${running_version:-nothing}; nothing was changed" ;;
     esac
+    check_db_target "$number"
     # The same checks sonar-hop.sh makes later, while the service still runs.
     out=$(DRY_RUN=1 "$here/sonar-hop.sh" "$version" "$java" 2>&1) || { printf '%s\n' "$out"; die "hop $number: sonar-hop.sh would refuse this hop; nothing was changed"; }
   fi

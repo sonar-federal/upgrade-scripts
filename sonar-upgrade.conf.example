@@ -32,6 +32,9 @@
 #export SQLCMDPASSWORD='...'                   # sudo drops variables exported in your shell, so set it here
 #export BACKUP_DIR=/var/opt/mssql/backup       # on the SQL Server machine, writable by the SQL Server service
 #export SQLCMD_OPTS=-C                         # only if the SQL Server certificate is not trusted by this host
+# The upgrade stops before it changes anything if DB_HOST and DB_NAME do not name the same server and database
+# as sonar.jdbc.url in your current sonar.properties. Set DB_CHECK=0 only if the two are different names for one server.
+#DB_CHECK=1
 BACKUP_CMD="'$here/backup-mssql.sh'"
 RESTORE_CMD="'$here/restore-mssql.sh'"
 

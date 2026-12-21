@@ -36,7 +36,7 @@ source "$conf"
 : "${POLL_SECONDS:=5}"
 [[ "$POLL_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo "POLL_SECONDS must be a whole number of at least 1" >&2; exit 2; }
 export SONAR_LINK SERVICE_NAME
-for name in SONAR_USER SONAR_GROUP UNIT_FILE UPDATE_UNIT STAGING_DIR ZIP_PREFIX; do
+for name in SONAR_USER SONAR_GROUP UNIT_FILE UPDATE_UNIT STAGING_DIR ZIP_PREFIX DB_HOST DB_NAME; do
   [ -z "${!name+x}" ] || export "${name?}"
 done
 
