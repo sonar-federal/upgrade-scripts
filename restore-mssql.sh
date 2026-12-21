@@ -34,7 +34,8 @@ echo "restore: $file"
 trap 'run "ALTER DATABASE [$db_name] SET MULTI_USER" >/dev/null 2>&1 || true' EXIT
 # One batch, which keeps the gap between the statements as short as possible.
 run "ALTER DATABASE [$db_name] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; RESTORE DATABASE [$db_name] FROM DISK=N'$file' WITH REPLACE, RECOVERY; ALTER DATABASE [$db_name] SET MULTI_USER"
-state=$(run "SET NOCOUNT ON; SELECT 'database: ' + name + ', collation ' + ISNULL(collation_name, 'none') + ', read committed snapshot ' + CAST(is_read_committed_snapshot_on AS varchar(1)) + ', access ' + user_access_desc FROM sys.databases WHERE name = N'$db_name'" -h -1 -W)
+# COLLATE DATABASE_DEFAULT: the session runs in master, whose collation differs from the column's.
+state=$(run "SET NOCOUNT ON; SELECT 'database: ' + name + ', collation ' + ISNULL(collation_name COLLATE DATABASE_DEFAULT, 'none') + ', read committed snapshot ' + CAST(is_read_committed_snapshot_on AS varchar(1)) + ', access ' + user_access_desc FROM sys.databases WHERE name = N'$db_name'" -h -1 -W)
 echo "$state"
 case "$state" in *"access MULTI_USER"*) ;; *) echo "the database is not back in multi-user mode after the restore" >&2; exit 1 ;; esac
 echo "restored: $file"
