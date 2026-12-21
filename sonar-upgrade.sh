@@ -207,6 +207,9 @@ check_db_target() { # check_db_target <hop number>
   if [ -n "$u_inst" ] && [ -n "$w_inst" ] && [ "$u_inst" != "$w_inst" ]; then
     die "hop $number: SonarQube uses the SQL Server instance '$u_inst' (sonar.jdbc.url) but the backup would use '$w_inst' (DB_HOST). Make them match; nothing was changed"
   fi
+  if { [ -n "$u_inst" ] && [ -z "$w_inst" ]; } || { [ -z "$u_inst" ] && [ -n "$w_inst" ]; }; then
+    log "WARNING: hop $number: only one of sonar.jdbc.url ('${u_inst:-none}') and DB_HOST ('${w_inst:-none}') names a SQL Server instance; make sure both mean the same one"
+  fi
   if [ -n "$u_port" ] && [ -n "$w_port" ] && [ "$u_port" != "$w_port" ]; then
     die "hop $number: SonarQube uses port '$u_port' (sonar.jdbc.url) but the backup would use '$w_port' (DB_HOST). Make them match; nothing was changed"
   fi
