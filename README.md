@@ -18,12 +18,12 @@ For each hop, in this order:
 2. **Stop** the service and confirm it is stopped.
 3. **Back up the database** with your backup command (`backup-mssql.sh` by default). If it fails, the run stops with the old version still in place.
 4. **Switch** (`sonar-hop.sh`): unpack the zip, write the new `sonar.properties` (database and listener settings carried over, plus `EXTRA_PROPERTIES_FILE`), point the symlink and the unit at the new folder.
-5. **Start** the new version. It answers with `DB_MIGRATION_NEEDED`.
-6. **Migrate**: the script calls `/api/system/migrate_db` and waits for `UP`. It gives up early if the status stays `DOWN` or the service exits.
+5. **Start** the new version. It answers with `DB_MIGRATION_NEEDED` (or `UP` if there is nothing to migrate).
+6. **Migrate**: the script calls `/api/system/migrate_db` and waits for `UP`. It gives up early if the status stays `DOWN`, comes back as `DB_MIGRATION_NEEDED`, or systemd reports that the service exited or is waiting to restart it.
 7. **Check** that the server reports exactly the version the hop installed, then run your optional `POST_HOP_CMD`.
 8. **Next hop.** The path has to go through each long-term-active release in order, which is why there are four hops and not one.
 
-If a step fails, the script stops there and tells you which of three states you are in: nothing changed, not switched yet, or switched and started. The next-step advice for each is in "If a hop fails" below. `sonar-rollback.sh` reverses a hop: it stops the service, restores the database backup taken before that hop, points the symlink and unit back at the earlier folder, and starts it.
+If a step fails, the script stops there and tells you which of three states you are in: nothing changed, not switched yet, or switched (the new version may or may not have started). The next-step advice for each is in "If a hop fails" below. `sonar-rollback.sh` reverses a hop: it stops the service, restores the database backup taken before that hop, points the symlink and unit back at the earlier folder, and starts it.
 
 | File (in the order you use them) | What it does |
 |---|---|
@@ -50,11 +50,11 @@ If a step fails, the script stops there and tells you which of three states you 
 
    `sudo ./sonar-upgrade.sh --check`
 
-4. Upgrade a copy of your instance first, with the same steps (restore a backup of your database onto a second SQL Server database and a second host). Then, in the maintenance window and inside `tmux` or `screen` so that a dropped SSH session cannot interrupt a hop:
+4. Upgrade a copy of your instance first, with the same steps (restore a backup of your database onto a second SQL Server database and a second host). Then, in the maintenance window and inside `tmux` or `screen` so that a dropped SSH session cannot interrupt a hop (neither is installed on RHEL 8.9 by default: `sudo dnf install tmux`):
 
    `sudo ./sonar-upgrade.sh`
 
-   One hop only: `sudo ./sonar-upgrade.sh 2`. The log is written to `LOG_DIR`.
+   One hop only: `sudo ./sonar-upgrade.sh 2`. A hop and every hop after it: `sudo ./sonar-upgrade.sh --from 2`. The log is written to `LOG_DIR`.
 
 Sonar documents two settings for the SQL Server JDBC URL: "If your Microsoft SQL Server does not support encryption, you must add `encrypt=false`", and "If your Microsoft SQL Server requires encryption but you do not want SonarQube to validate the certificate, you must add `trustServerCertificate=true`". In the validated run the first start on hop 1 failed with `PKIX path building failed` and `;encrypt=false` fixed it on SQL Server 2019. Choose the setting that matches your server, and set `JDBC_FIX` to have it applied on hop 1, only when that error is in the log. It is empty by default, so the script does not change your connection security unless you ask it to.
 
@@ -63,7 +63,7 @@ Sonar documents two settings for the SQL Server JDBC URL: "If your Microsoft SQL
 The script stops at the first failed step and never restarts the old version by itself: the database may already be migrated. After the service was stopped, a failure can leave SonarQube running but not usable (status `DB_MIGRATION_NEEDED`, `DB_MIGRATION_RUNNING` or `DOWN`); the log shows the status. Read the log and the service log first, then choose:
 
 - **The hop failed before the switch** (the log says the install was NOT switched: the backup or `sonar-hop.sh` failed; if the service did not stop, nothing was changed and the old version is still running). The link still points at the old version. Fix the cause, start the old version (`sudo systemctl start sonarqube`), remove `/opt/sonarqube-<new full version>` if it was left behind, and run the same hop again: `sudo ./sonar-upgrade.sh <same hop number>`.
-- **Continue** (the hop failed after the switch). Fix the cause. If the new version is not running, start it: `sudo systemctl start sonarqube`. If its status is `DB_MIGRATION_NEEDED`, run the migration: `curl -s -X POST http://localhost:9000/api/system/migrate_db`, and wait until `curl -s http://localhost:9000/api/system/status` shows `UP` with the version you expect. Then run the next hop on its own: `sudo ./sonar-upgrade.sh <next hop number>`. For a certificate error on hop 1, add the setting from the previous section to `sonar.properties` in the new tree first.
+- **Continue** (the hop failed after the switch). Fix the cause. If the new version is not running, start it: `sudo systemctl start sonarqube`. If its status is `DB_MIGRATION_NEEDED`, run the migration: `curl -s -X POST http://localhost:9000/api/system/migrate_db`, and wait until `curl -s http://localhost:9000/api/system/status` shows `UP` with the version you expect. Then run the remaining hops: `sudo ./sonar-upgrade.sh --from <next hop number>`. For a certificate error on hop 1, first add the setting from the previous section to the database line of the new tree's `sonar.properties` (it is readable by root only), for example: `sudo sed -i '/^sonar.jdbc.url=/ s/$/;encrypt=false/' /opt/sonarqube/conf/sonar.properties`; then start the service and run the migration as described here. This path ran on RHEL 8.9, with the later hops started one at a time (`sudo ./sonar-upgrade.sh 2`, then 3, then 4).
 - **Roll back.** Use the backup taken before the hop you are undoing, or the one taken before hop 1 to go all the way back to 8.9. The backup path is printed by `backup-mssql.sh` ("backup verified: ..."). The earlier tree must still be in `/opt`:
 
   `sudo ./sonar-rollback.sh <full version of your 8.9 install, for example 8.9.10.61524> /usr/lib/jvm/jre-11-openjdk/bin/java <backup file>`
@@ -76,12 +76,12 @@ In an earlier validation run on the same environment, eight rollbacks to 8.9.10 
 
 ## After the upgrade
 
-The scripts do the install and migration. These stay with you: custom profiles that lose rules Sonar removed, scanners and CI agents on Java 21 (Sonar's 2026.5 release notes: "Starting with version 2026.4, Java 21 is required" when JRE auto-provisioning is not used), and your own CLI and scanner versions.
+The scripts do the install and migration. In the comparison of the test instance, the default quality gate changed from "Sonar way" to "Sonar way (legacy)", the five projects that used "Sonar way" moved with it (their conditions and status were unchanged), and the migration deleted one setting, so check your gates and settings. These stay with you as well: custom profiles that lose rules Sonar removed, scanners and CI agents on Java 21 (Sonar's 2026.5 release notes: "Starting with version 2026.4, Java 21 is required" when JRE auto-provisioning is not used), and your own CLI and scanner versions.
 
 ## What was checked
 
-- The hop logic and the order of the steps ran for real in the validated run, in the scripts these were generalized from: four hops on RHEL 8.9 with SQL Server 2019, each reaching UP with the data compared against 8.9. Eight rollbacks ran in an earlier run of the validation environment, through the scripts these were generalized from; `sonar-rollback.sh` and `restore-mssql.sh` themselves have only run against the simulated install tree.
-- This packaged form is generalized from those scripts (settings in place of fixed paths, `--check`, `EXTRA_PROPERTIES_FILE`, a version check after each hop, a local orchestrator). It was checked with ShellCheck and with a harness of 82 checks that runs the scripts against a simulated install tree. It has not been run against a live SonarQube instance in this form, which is why step 4 above is a copy of your instance.
+- **Run on a real host.** These scripts, as packaged, ran on RHEL 8.9 with SonarQube Server 8.9.10 Enterprise (zip installation) and SQL Server 2019, without FIPS mode. With `JDBC_FIX=encrypt=false` set, one `sudo ./sonar-upgrade.sh` took the instance through all four hops to 2026.5.7 in 6 minutes 27 seconds, with migrations of 41, 71, 56 and 86 seconds. On hop 1 it met the certificate error and applied the setting by itself. The data then matched the 8.9 snapshot in all 76 sections compared (two custom quality profiles changed in rule content, because Sonar removed rules). A rollback from 2026.5.7 to 8.9.10 with `sonar-rollback.sh` and the backup taken before hop 1 was UP again 31 seconds after the stop, on a database of about 120 MB. The same path, without `JDBC_FIX`, also ran: hop 1 stopped on the certificate error, the steps in "If a hop fails" got it moving, and hops 2 to 4 followed.
+- **Not run on a real host.** `--from`, the other failure cases (a failing backup, a failed stop, a wrong service user), a restore that fails half way, FIPS mode, and large databases. These were checked with ShellCheck and a harness of 91 checks that runs the scripts against a simulated install tree (it passed on macOS and on Rocky Linux 8 with bash 4.4 and GNU sed, the versions on RHEL 8).
 - The snapshot comparison used to prove that all data was carried over (76 sections) is not included. It is built around the validation instance's data and would need rewriting for yours.
 
 These scripts are an example to adapt, provided as is. They are not part of the SonarQube product and are outside the scope of Sonar Support; read them, and rehearse on a copy, before you run them as root.

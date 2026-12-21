@@ -7,6 +7,7 @@
 #   sudo ./sonar-upgrade.sh --check     check what can be checked, change nothing
 #   sudo ./sonar-upgrade.sh             all hops
 #   sudo ./sonar-upgrade.sh 2           only hop 2 (the server must already run the version hop 2 starts from)
+#   sudo ./sonar-upgrade.sh --from 2    hop 2 and every hop after it (to carry on after a failed hop)
 #
 # Settings come from a bash file, sonar-upgrade.conf in this folder by default (override with
 # SONAR_UPGRADE_CONF). See sonar-upgrade.conf.example for every setting.
@@ -57,13 +58,21 @@ done
 
 check_only=0
 only=""
-for arg in "$@"; do
-  case "$arg" in
+from=""
+from_set=0
+usage="usage: $0 [--check] [hop number | --from hop number]"
+while [ $# -gt 0 ]; do
+  case "$1" in
     --check) check_only=1 ;;
-    [1-9]) only="$arg" ;;
-    *) echo "usage: $0 [--check] [hop number]" >&2; exit 2 ;;
+    --from) [ "$from_set" = 0 ] && [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; from="$2"; from_set=1; shift ;;
+    --from=*) [ "$from_set" = 0 ] || { echo "$usage" >&2; exit 2; }; from="${1#--from=}"; from_set=1 ;;
+    [1-9]) [ -z "$only" ] || { echo "$usage" >&2; exit 2; }; only="$1" ;;
+    *) echo "$usage" >&2; exit 2 ;;
   esac
+  shift
 done
+[ "$from_set" = 0 ] || [[ "$from" =~ ^[1-9]$ ]] || { echo "$usage" >&2; exit 2; }
+[ -z "$from" ] || [ -z "$only" ] || { echo "use either a hop number or --from, not both" >&2; exit 2; }
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
@@ -81,6 +90,14 @@ api() { curl -s --max-time 30 "$@"; }
 status_of() { api "$SONAR_URL/api/system/status" | sed -n 's/.*"status":"\([A-Z_]*\)".*/\1/p'; }
 version_of() { api "$SONAR_URL/api/system/status" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p'; }
 
+# True when systemd says the service is not running any more: inactive, failed, or waiting to be
+# restarted after it exited (a unit with Restart=always shows "activating" with the sub-state
+# "auto-restart"). A plain "activating" is a service that is still starting, so it does not count.
+service_gone() {
+  case "$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || true)" in inactive|failed) return 0 ;; esac
+  [ "$(systemctl show -p SubState --value "$SERVICE_NAME" 2>/dev/null || true)" = auto-restart ]
+}
+
 # Waits until the web API reports one of the given statuses; prints the status that ended it.
 wait_status() { # wait_status <timeout seconds> <status> [<status> ...]
   local limit=$1; shift
@@ -90,6 +107,7 @@ wait_status() { # wait_status <timeout seconds> <status> [<status> ...]
     for want in "$@"; do
       if [ "$status" = "$want" ]; then printf '%s' "$status"; return 0; fi
     done
+    if service_gone; then printf SERVICE_EXITED; return 1; fi
     sleep "$POLL_SECONDS"; waited=$((waited + POLL_SECONDS))
   done
   printf '%s' "${status:-NO_ANSWER}"; return 1
@@ -104,11 +122,12 @@ wait_migration() { # wait_migration <timeout seconds>
     status=$(status_of || true)
     case "$status" in
       UP) printf UP; return 0 ;;
-      DOWN) down=$((down + 1)); if [ "$down" -ge 3 ]; then printf DOWN; return 1; fi ;;
+      # DB_MIGRATION_NEEDED again after the migration was accepted means the server restarted.
+      DOWN|DB_MIGRATION_NEEDED) down=$((down + 1)); if [ "$down" -ge 3 ]; then printf '%s' "$status"; return 1; fi ;;
       "") ;;
       *) down=0 ;;
     esac
-    systemctl is-active --quiet "$SERVICE_NAME" || { printf SERVICE_EXITED; return 1; }
+    if service_gone; then printf SERVICE_EXITED; return 1; fi
     sleep "$POLL_SECONDS"; waited=$((waited + POLL_SECONDS))
   done
   printf '%s' "${status:-NO_ANSWER}"; return 1
@@ -149,7 +168,8 @@ switched=0           # sonar-hop.sh finished: the link and the unit point at the
 on_exit() {
   rc=$?
   if [ "$rc" -ne 0 ] && [ -n "$stopped_for_hop" ]; then
-    log "Hop $stopped_for_hop did not finish. Server status now: $(status_of || true)"
+    now=$(status_of || true)
+    log "Hop $stopped_for_hop did not finish. Server status now: ${now:-no answer from the web API (service state: $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || true))}"
     [ "$(readlink -f "$SONAR_LINK")" = "$link_before" ] || switched=1
     if [ "$service_stopped" = 0 ]; then
       log "The service did not stop; the old version is still running and nothing was changed."
@@ -158,7 +178,7 @@ on_exit() {
       log "start the old version (systemctl start $SERVICE_NAME), remove the new tree if it was left behind, then run this hop again."
     else
       log "The service was stopped for this hop and the old version is NOT restarted by this script. If a status is shown above,"
-      log "SonarQube is running but not usable (DB_MIGRATION_NEEDED, DB_MIGRATION_RUNNING and DOWN all mean that)."
+      log "SonarQube is running but not usable (DB_MIGRATION_NEEDED, DB_MIGRATION_RUNNING and DOWN all mean that); if there is no answer, the web API is not up (check the service state shown above)."
       log "Read the log above, then continue or roll back as described in the README."
     fi
   fi
@@ -169,9 +189,9 @@ trap on_exit EXIT
 selected=()
 for hop in "${HOPS[@]}"; do
   IFS='|' read -r number _ _ _ <<<"$hop"
-  if [ -z "$only" ] || [ "$only" = "$number" ]; then selected+=("$hop"); fi
+  if { [ -z "$only" ] && [ -z "$from" ]; } || [ "$only" = "$number" ] || { [ -n "$from" ] && [ "$number" -ge "$from" ]; }; then selected+=("$hop"); fi
 done
-[ "${#selected[@]}" -gt 0 ] || die "no hop matches '$only'"
+[ "${#selected[@]}" -gt 0 ] || die "no hop matches '${only:-$from}'"
 
 if [ "$check_only" = 1 ]; then
   log "CHECK ONLY: nothing will be changed"
@@ -211,13 +231,14 @@ for hop in "${selected[@]}"; do
   "$here/sonar-hop.sh" "$version" "$java" | sed 's/^/  /'
   switched=1
   systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
+  since=$(date '+%F %T')
   systemctl start "$SERVICE_NAME"
 
   if status=$(wait_status "$START_TIMEOUT" DB_MIGRATION_NEEDED UP); then
     log "after start: $status"
   elif [ "$number" = 1 ] && [[ "$JDBC_FIX" =~ ^(encrypt=false|trustServerCertificate=true)$ ]]; then
     # SQL Server driver certificate error: apply the documented setting once, only if the log shows it.
-    pkix=$(journalctl -u "$SERVICE_NAME" --no-pager -n 500 | grep -E 'PKIX|secure connection to SQL Server' | cut -c1-300 | head -4 || true)
+    pkix=$(journalctl -u "$SERVICE_NAME" --since "$since" --no-pager | grep -E 'PKIX|secure connection to SQL Server' | cut -c1-300 | head -4 || true)
     [ -n "$pkix" ] || die "hop 1 did not start (status: $status) and the log shows no certificate error; JDBC_FIX was not applied"
     printf '%s\n' "$pkix" | sed 's/^/  /'
     log "applying the documented JDBC setting: $JDBC_FIX"
@@ -225,10 +246,13 @@ for hop in "${selected[@]}"; do
     # Drop an existing setting of the same name, then append the documented one to the URL line.
     sed -i -E "/^sonar\\.jdbc\\.url=/{s/;${JDBC_FIX%%=*}=[^;]*//g;s#\$#;${JDBC_FIX}#;}" "$SONAR_LINK/conf/sonar.properties"
     systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
+    since=$(date '+%F %T')
     systemctl start "$SERVICE_NAME"
     status=$(wait_status "$START_TIMEOUT" DB_MIGRATION_NEEDED UP) || die "still not up after the JDBC setting (status: $status)"
     log "after the JDBC setting: $status"
   else
+    err=$(journalctl -u "$SERVICE_NAME" --since "$since" --no-pager 2>/dev/null | grep -E 'Caused by|ERROR|Exception' | cut -c1-250 | tail -3 || true)
+    [ -z "$err" ] || { log "last errors in the service log:"; printf '%s\n' "$err" | sed 's/^/  /'; }
     die "hop $number: the server did not start (status: $status). For a certificate error on SQL Server see JDBC_FIX in the settings file and the README"
   fi
 

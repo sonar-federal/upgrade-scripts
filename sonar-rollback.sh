@@ -98,7 +98,11 @@ waited=0 status=""
 while [ "$waited" -lt "$START_TIMEOUT" ]; do
   status=$(status_of || true)
   [ "$status" != UP ] || break
-  systemctl is-active --quiet "$SERVICE_NAME" || die "$SERVICE_NAME stopped while starting (status: ${status:-none}); read the service log"
+  case "$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || true)" in
+    inactive|failed) die "$SERVICE_NAME stopped while starting (status: ${status:-none}); read the service log" ;;
+  esac
+  [ "$(systemctl show -p SubState --value "$SERVICE_NAME" 2>/dev/null || true)" != auto-restart ] \
+    || die "$SERVICE_NAME exited and systemd is restarting it (status: ${status:-none}); read the service log"
   sleep "$POLL_SECONDS"; waited=$((waited + POLL_SECONDS))
 done
 [ "$status" = UP ] || die "the rolled-back version did not come up (status: ${status:-none})"

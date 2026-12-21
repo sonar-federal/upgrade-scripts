@@ -22,10 +22,11 @@ file="${BACKUP_FILE:?set BACKUP_FILE}"
 test -x "$sqlcmd" || { echo "sqlcmd not found: $sqlcmd (set SQLCMD)" >&2; exit 1; }
 export SQLCMDPASSWORD
 
-run() {
-  # shellcheck disable=SC2086
+run() { # run <statement> [extra sqlcmd options]
+  local statement=$1; shift
   # -d master: the restore must not run from a session inside the database it replaces.
-  "$sqlcmd" -S "$db_host" -U "$DB_USER" -d master $sqlcmd_opts -Q "$1"
+  # shellcheck disable=SC2086
+  "$sqlcmd" -S "$db_host" -U "$DB_USER" -d master $sqlcmd_opts "$@" -Q "$statement"
 }
 
 echo "restore: $file"
@@ -33,5 +34,7 @@ echo "restore: $file"
 trap 'run "ALTER DATABASE [$db_name] SET MULTI_USER" >/dev/null 2>&1 || true' EXIT
 # One batch, which keeps the gap between the statements as short as possible.
 run "ALTER DATABASE [$db_name] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; RESTORE DATABASE [$db_name] FROM DISK=N'$file' WITH REPLACE, RECOVERY; ALTER DATABASE [$db_name] SET MULTI_USER"
-run "SELECT name, collation_name, is_read_committed_snapshot_on, user_access_desc FROM sys.databases WHERE name = N'$db_name'"
+state=$(run "SET NOCOUNT ON; SELECT 'database: ' + name + ', collation ' + ISNULL(collation_name, 'none') + ', read committed snapshot ' + CAST(is_read_committed_snapshot_on AS varchar(1)) + ', access ' + user_access_desc FROM sys.databases WHERE name = N'$db_name'" -h -1 -W)
+echo "$state"
+case "$state" in *"access MULTI_USER"*) ;; *) echo "the database is not back in multi-user mode after the restore" >&2; exit 1 ;; esac
 echo "restored: $file"
